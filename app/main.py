@@ -46,3 +46,57 @@ def post_rebuild():
         result = rebuild_read_models(conn)
         conn.commit()
     return result
+
+
+
+@app.get("/v1/giftcards/{card_id}")
+def get_giftcard(card_id: str):
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT card_id, balance_minor, offline_limit_minor,
+                       offline_spent_minor, overspend_flagged, overspend_minor, updated_at
+                FROM gift_cards
+                WHERE card_id = %s
+                """,
+                (card_id,),
+            )
+            row = cur.fetchone()
+    if row is None:
+        return {"card_id": card_id, "found": False}
+    return {
+        "card_id": row[0],
+        "balance_minor": row[1],
+        "offline_limit_minor": row[2],
+        "offline_spent_minor": row[3],
+        "overspend_flagged": row[4],
+        "overspend_minor": row[5],
+        "updated_at": row[6].isoformat() if row[6] else None,
+        "found": True,
+    }
+
+
+@app.get("/v1/loyalty/{account_id}")
+def get_loyalty(account_id: str):
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT account_id, earned_points, burned_points, balance_points, updated_at
+                FROM loyalty_accounts
+                WHERE account_id = %s
+                """,
+                (account_id,),
+            )
+            row = cur.fetchone()
+    if row is None:
+        return {"account_id": account_id, "found": False}
+    return {
+        "account_id": row[0],
+        "earned_points": row[1],
+        "burned_points": row[2],
+        "balance_points": row[3],
+        "updated_at": row[4].isoformat() if row[4] else None,
+        "found": True,
+    }

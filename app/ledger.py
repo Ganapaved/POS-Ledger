@@ -4,7 +4,7 @@ from datetime import date, datetime, timezone
 from typing import Any
 from fastapi import HTTPException
 import psycopg
-from app.config import to_business_date
+from app.config import to_business_date,OFFLINE_GIFTCARD_CAP_MINOR
 
 
 def _ensure_store_day_row(
@@ -190,12 +190,29 @@ def ingest_batch(conn: psycopg.Connection[Any], events: list[Any]) -> dict[str, 
                     occurred_at=ev.occurred_at,
                     received_at=now_utc,
                 )
+                if ev.event_type == "giftcard_redeem":
+                    _apply_giftcard_event(
+                        cur=cur,
+                        card_id=ev.card_id,
+                        is_offline=ev.is_offline,
+                        amount_minor=ev.amount_minor,
+                        payload=ev.payload or {},
+                        default_offline_cap_minor=OFFLINE_GIFTCARD_CAP_MINOR,
+                    )
 
-    except psycopg.Error as exc:
+                if ev.event_type in ("loyalty_earn", "loyalty_burn"):
+                    _apply_loyalty_event(
+                        cur=cur,
+                        account_id=ev.account_id,
+                        event_type=ev.event_type,
+                        loyalty_points=ev.loyalty_points,
+                    )
+
+    except (psycopg.Error,ValueError) as exc:
         conn.rollback()
         raise HTTPException(
             status_code=400,
-            detail=f"Database rejected batch: {exc.pgerror or str(exc)}",
+            detail=f"Database rejected batch: {getattr(exc, 'pgerror', None) or str(exc)}",
         ) from exc
 
     return {
@@ -329,3 +346,118 @@ def rebuild_read_models(conn: psycopg.Connection[Any]) -> dict[str, Any]:
         "rebuilt_store_days": len(canonical_rows),
         "sha256": digest,
     }
+
+
+def _apply_giftcard_event(
+    cur: psycopg.Cursor[Any],
+    card_id: str | None,
+    is_offline: bool,
+    amount_minor: int,
+    payload: dict[str, Any],
+    default_offline_cap_minor: int,
+) -> None:
+    if not card_id or amount_minor <= 0:
+        return
+
+    initial_balance = int(payload.get("initial_balance_minor", 0))
+    card_cap = int(payload.get("offline_limit_minor", default_offline_cap_minor))
+
+    cur.execute(
+        """
+        INSERT INTO gift_cards (card_id, balance_minor, offline_limit_minor)
+        VALUES (%s, %s, %s)
+        ON CONFLICT (card_id) DO NOTHING
+        """,
+        (card_id, max(0, initial_balance), max(0, card_cap)),
+    )
+    cur.execute(
+        """
+        SELECT balance_minor, offline_limit_minor, offline_spent_minor,
+               overspend_flagged, overspend_minor
+        FROM gift_cards
+        WHERE card_id = %s
+        FOR UPDATE
+        """,
+        (card_id,),
+    )
+    row = cur.fetchone()
+    if row is None:
+        return
+
+    balance, limit_minor, offline_spent, flagged, overspend = row
+
+    new_offline_spent = offline_spent + amount_minor if is_offline else offline_spent
+    offline_excess = max(0, new_offline_spent - limit_minor) if is_offline else 0
+    balance_shortfall = max(0, amount_minor - balance)
+    new_balance = max(0, balance - amount_minor)
+
+    total_overspend = max(overspend, offline_excess, balance_shortfall)
+    new_flagged = flagged or (offline_excess > 0) or (balance_shortfall > 0)
+
+    cur.execute(
+        """
+        UPDATE gift_cards
+        SET balance_minor       = %s,
+            offline_spent_minor = %s,
+            overspend_flagged   = %s,
+            overspend_minor     = %s,
+            updated_at          = NOW()
+        WHERE card_id = %s
+        """,
+        (new_balance, new_offline_spent, new_flagged, total_overspend, card_id),
+    )
+
+
+def _apply_loyalty_event(
+    cur: psycopg.Cursor[Any],
+    account_id: str | None,
+    event_type: str,
+    loyalty_points: int,
+) -> None:
+    if not account_id or event_type not in ("loyalty_earn", "loyalty_burn"):
+        return
+
+    pts = abs(loyalty_points)
+    cur.execute(
+        """
+        INSERT INTO loyalty_accounts (account_id)
+        VALUES (%s)
+        ON CONFLICT (account_id) DO NOTHING
+        """,
+        (account_id,),
+    )
+    cur.execute(
+        """
+        SELECT earned_points, burned_points
+        FROM loyalty_accounts
+        WHERE account_id = %s
+        FOR UPDATE
+        """,
+        (account_id,),
+    )
+    row = cur.fetchone()
+    if row is None:
+        return
+
+    earned, burned = row
+    if event_type == "loyalty_earn":
+        new_earned = earned + pts
+        new_burned = burned
+    else:
+        new_earned = earned
+        new_burned = burned + pts
+        if new_burned > new_earned:
+            raise ValueError(
+                f"Insufficient loyalty points on {account_id}: tried to burn {new_burned}, earned {new_earned}"
+            )
+
+    cur.execute(
+        """
+        UPDATE loyalty_accounts
+        SET earned_points = %s,
+            burned_points = %s,
+            updated_at    = NOW()
+        WHERE account_id = %s
+        """,
+        (new_earned, new_burned, account_id),
+    )
