@@ -1,6 +1,6 @@
 from fastapi.testclient import TestClient
 from app.main import app
-
+import uuid
 client = TestClient(app)
 
 
@@ -11,14 +11,17 @@ def test_health():
 
 
 def test_idempotency_and_orphan_return_resolution():
+    suffix=uuid.uuid4().hex[:8]
+    ret_id=f"t_ret_{suffix}"
+    sale_id=f"t_sale_{suffix}"
     batch = {
         "events": [
             {
-                "event_id": "t_ret_1",
+                "event_id": ret_id,
                 "store_id": "st_test",
                 "terminal_id": "pos_1",
                 "event_type": "return",
-                "reference_event_id": "t_sale_1",
+                "reference_event_id": sale_id,
                 "amount_minor": 3000,
                 "occurred_at": "2026-12-05T06:00:00Z",
             }
@@ -37,7 +40,7 @@ def test_idempotency_and_orphan_return_resolution():
     sale_batch = {
         "events": [
             {
-                "event_id": "t_sale_1",
+                "event_id": sale_id,
                 "store_id": "st_test",
                 "terminal_id": "pos_1",
                 "event_type": "sale",
